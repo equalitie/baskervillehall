@@ -218,6 +218,18 @@ ALTCHA_CLICK_COOLDOWN_MINUTES = 15   # per host + UA; a re-send resets the visit
 # until the next renewal (tapol.org, Nov 16 05:53: an hour without the challenge). So a renewal
 # within this many seconds after the previous expiry waits until then.
 CHALLENGE_ALL_RENEW_GAP_SECONDS = int(os.environ.get('FIRST_RESPONDER_CHALLENGE_ALL_RENEW_GAP_SECONDS', '120'))
+# A challenge_all for a host that already had one in the last CHALLENGE_ALL_REPEAT_HOURS gets twice
+# the previous TTL, up to CHALLENGE_ALL_MAX_TTL_MINUTES, and one that expires while the host's
+# incident is still open is renewed. With 30-minute TTLs a 2-hour attack had two gaps (Nov 27,
+# 2026: 36 minutes, then 4 minutes with 18,854 origin errors).
+CHALLENGE_ALL_REPEAT_HOURS = 2
+CHALLENGE_ALL_MAX_TTL_MINUTES = 360
+# A browser UA seen on this many % of the busy Deflect hosts in the last 24 h is a common browser:
+# real readers, not a botnet signature. It gets no one-click AltCha and no UA+fingerprint
+# challenge (Nov 27, 2026: Android "10; K" Chrome/158 and Windows Chrome/158 were clicked during
+# reader surges; 700 readers passed). Botnet UAs reach 12-17%, common ones 25-47%.
+COMMON_UA_MIN_HOST_PCT = 20.0
+COMMON_UA_BUSY_HOST_REQUESTS = 24000  # a day; hosts below are not counted
 ALTCHA_CLICK_MAX_UAS = 2
 ALTCHA_CLICK_ACTION = 'altcha_click_ua'  # also excluded from the LLM re-analysis timer
 # Each re-send carries force_new and resets the visitors' cookies. When the UA still passes
@@ -653,6 +665,8 @@ class IncidentFirstResponder:
         self.challenge_all_ttl_minutes = challenge_all_ttl_minutes
         self._llm_last_called: dict = {}   # host → timestamp of last LLM call
         self._deferred_challenge_all: dict = {}  # host → (send_at, kwargs for _send_banjax_command)
+        self._common_uas: set = set()  # see _refresh_common_uas
+        self._common_uas_at = 0.0
         self._llm_last_action: dict = {}   # host → last LLM action (for extended cooldown)
         self.logger = logger or logging.getLogger(self.__class__.__name__)
         self._producer = KafkaProducer(**kafka_connection) if kafka_connection else None
@@ -829,6 +843,22 @@ class IncidentFirstResponder:
             rows = cur.fetchall()
         return {r[0]: float(r[1]) for r in rows}
 
+    def _dnet_partition(self, dnet, host):
+        """Kafka partition of the host's dnet, or -1. A known dnet without a partition (a new dnet
+        missing from DNET_PARTITION_MAP) is logged: such commands go out by key and land in some
+        other dnet's partition, so the host's edges never get them (a site on a new dnet,
+        Nov 26-30, 2026: 14 challenge_all lost). Once per host and hour."""
+        partition = self.dnet_partition_map.get(dnet, -1)
+        if partition < 0 and dnet not in ('-', '', None):
+            seen = self.__dict__.setdefault('_unknown_dnet_logged', {})
+            now = time.time()
+            if now - seen.get(host, 0) > 3600:
+                seen[host] = now
+                self.logger.warning(
+                    f"[FIRST_RESPONDER] UNKNOWN DNET: host={host} dnet={dnet!r} is not in DNET_PARTITION_MAP; "
+                    f"commands go out by key and will probably not reach the host's edges")
+        return partition
+
     def _get_host_dnet(self, conn, host):
         """Return the dnet for a host from host_dnet table (populated by session pipeline).
         Returns '-' if unknown — caller falls back to key-based routing."""
@@ -865,7 +895,7 @@ class IncidentFirstResponder:
         }
         encoded = json.dumps(finalize_command(command)).encode('utf-8')
         key = bytearray(host, encoding='utf-8')
-        partition = self.dnet_partition_map.get(dnet, -1)
+        partition = self._dnet_partition(dnet, host)
         if self._producer is not None:
             self._producer.send(topic=self.topic_commands, value=encoded, key=key)
         if partition < 0:
@@ -907,7 +937,7 @@ class IncidentFirstResponder:
             }
             value = json.dumps(finalize_command(command)).encode('utf-8')
             key = bytearray(host, encoding='utf-8')
-            partition = self.dnet_partition_map.get(dnet, -1)
+            partition = self._dnet_partition(dnet, host)
             if self._producer is not None:
                 self._producer.send(topic=self.topic_commands, value=value, key=key)
             if partition < 0:
@@ -956,7 +986,7 @@ class IncidentFirstResponder:
         for ua, total, passed, challenged in rows:
             total, passed, challenged = int(total or 0), int(passed or 0), int(challenged or 0)
             share = 100.0 * total / host_total
-            if not is_browser_ua(ua) or is_verifiable_crawler_ua(ua):
+            if not is_browser_ua(ua) or is_verifiable_crawler_ua(ua) or self.is_common_ua(ua):
                 continue
             if total < ALTCHA_CLICK_MIN_REQUESTS or share < ALTCHA_CLICK_MIN_SHARE:
                 continue
@@ -1008,7 +1038,8 @@ class IncidentFirstResponder:
             ua_rows = cur.fetchall()
         found = chronic_click.find_candidates(
             host_rows, ua_rows, hours,
-            is_candidate_ua=lambda ua: is_browser_ua(ua) and not is_verifiable_crawler_ua(ua))
+            is_candidate_ua=lambda ua: (is_browser_ua(ua) and not is_verifiable_crawler_ua(ua)
+                                        and not self.is_common_ua(ua)))
         self.logger.info(f"[CHRONIC_CLICK] {start:%m-%d %H}:00-{end:%H}:00 UTC: {len(host_rows)} host-hours, "
                          f"{len(ua_rows)} ua-hours, {len(found)} candidate(s), mode={chronic_click.MODE}")
         for c in found:
@@ -1111,7 +1142,7 @@ class IncidentFirstResponder:
             command.update(extra)
         key = bytearray(host, encoding='utf-8')
         dnet = self._get_host_dnet(conn, host) if conn is not None else '-'
-        partition = self.dnet_partition_map.get(dnet, -1)
+        partition = self._dnet_partition(dnet, host)
         # host-scoped decisions are per exact Host header: send them for host and www.host
         for h in (host_variants(host) if host_scoped else [None]):
             if h:
@@ -1224,6 +1255,76 @@ class IncidentFirstResponder:
             return None
         send_at = prev + timedelta(seconds=CHALLENGE_ALL_RENEW_GAP_SECONDS)
         return send_at if send_at > datetime.now(timezone.utc) else None
+
+    def _refresh_common_uas(self, conn):
+        """Hourly: UAs present on COMMON_UA_MIN_HOST_PCT % of the busy hosts in the last 24 h
+        (host_ua_mitigation_hour keeps a host's top UAs, so presence there means a real share)."""
+        if time.time() - self._common_uas_at < 3600:
+            return
+        self._common_uas_at = time.time()
+        with conn.cursor() as cur:
+            cur.execute("""
+                WITH busy AS (
+                    SELECT host FROM host_mitigation_hour
+                    WHERE hour >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '24 hours'
+                    GROUP BY host HAVING SUM(served + passed + challenged + blocked + rate_limited) >= %s)
+                SELECT u.ua, count(DISTINCT u.host)::float / NULLIF((SELECT count(*) FROM busy), 0) * 100
+                FROM host_ua_mitigation_hour u JOIN busy b ON b.host = u.host
+                WHERE u.hour >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '24 hours'
+                GROUP BY u.ua""", (COMMON_UA_BUSY_HOST_REQUESTS,))
+            rows = cur.fetchall()
+        self._common_uas = {ua for ua, pct in rows if pct is not None and pct >= COMMON_UA_MIN_HOST_PCT}
+        self.logger.info(f"[FIRST_RESPONDER] common UAs (>= {COMMON_UA_MIN_HOST_PCT:.0f}% of busy hosts): "
+                         f"{len(self._common_uas)}")
+
+    def is_common_ua(self, ua):
+        return ua in getattr(self, '_common_uas', ())
+
+    def _challenge_all_ttl_minutes(self, conn, host, base_minutes):
+        """base_minutes, or twice the TTL of a challenge_all sent for host in the last
+        CHALLENGE_ALL_REPEAT_HOURS, capped at CHALLENGE_ALL_MAX_TTL_MINUTES."""
+        if conn is None:
+            return base_minutes
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT ttl_minutes FROM first_responder_actions
+                WHERE host = %s AND action = 'challenge_all'
+                  AND created_at > NOW() - INTERVAL '1 hour' * %s
+                ORDER BY created_at DESC LIMIT 1""", (host, CHALLENGE_ALL_REPEAT_HOURS))
+            row = cur.fetchone()
+        if not row or not row[0]:
+            return base_minutes
+        return min(max(base_minutes, 2 * int(row[0])), CHALLENGE_ALL_MAX_TTL_MINUTES)
+
+    def _renew_challenge_all_open_incidents(self, conn):
+        """A challenge_all that expires within the next minute while the host's incident is still
+        open is renewed (doubled TTL; the send waits for the previous expiry, see
+        CHALLENGE_ALL_RENEW_GAP_SECONDS)."""
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT DISTINCT ON (a.host) a.host, a.expires_at, i.id
+                FROM first_responder_actions a
+                JOIN incidents i ON i.host = a.host AND i.ended_at IS NULL
+                                AND i.started_at > NOW() - INTERVAL '24 hours'
+                WHERE a.action = 'challenge_all' AND a.created_at > NOW() - INTERVAL '1 hour' * %s
+                ORDER BY a.host, a.expires_at DESC""", (CHALLENGE_ALL_MAX_TTL_MINUTES / 60 + 1,))
+            rows = cur.fetchall()
+        now = datetime.now(timezone.utc)
+        for host, expires_at, incident_id in rows:
+            if expires_at is None or not (now <= expires_at <= now + timedelta(seconds=60)):
+                continue
+            if is_host_whitelisted(host):
+                continue
+            ttl = self._challenge_all_ttl_minutes(conn, host, self.challenge_all_ttl_minutes)
+            self.logger.warning(f"[FIRST_RESPONDER] challenge_all renewal: host={host} incident_id={incident_id} "
+                                f"still open, previous expires {expires_at:%H:%M:%S}, ttl={ttl}min")
+            self._save_action(conn, incident_id, host, {
+                'action': 'challenge_all', 'target': [host], 'confidence': 'high',
+                'reasoning': 'Renewal: the incident is still open when the previous challenge_all expires.',
+                'ttl_minutes': ttl,
+            })
+            self._send_challenge_all(conn, host, ttl * 60, f'incident_id={incident_id} renewal')
+            conn.commit()
 
     def _send_challenge_all(self, conn, host, ttl_seconds, reason):
         """challenge_all now, or after the previous one's expiry (see CHALLENGE_ALL_RENEW_GAP_SECONDS)."""
@@ -1596,7 +1697,8 @@ class IncidentFirstResponder:
                     challenge_all_active = cur.fetchone() is not None
 
                 if not challenge_all_active:
-                    ttl_sec = self.challenge_all_ttl_minutes * 60
+                    ttl_min = self._challenge_all_ttl_minutes(conn, host, self.challenge_all_ttl_minutes)
+                    ttl_sec = ttl_min * 60
                     self.logger.warning(
                         f"[CLUSTER_RESPONDER] challenge_all triggered: host={host} "
                         f"persistent_cluster_incidents={recent_cluster_count} in last 30min"
@@ -1610,7 +1712,7 @@ class IncidentFirstResponder:
                             f"incidents in the last 30 minutes — sustained bot activity that "
                             f"per-IP blocking cannot stop. JS challenge wall deployed."
                         ),
-                        'ttl_minutes': self.challenge_all_ttl_minutes,
+                        'ttl_minutes': ttl_min,
                     })
                     self._send_challenge_all(
                         conn, host, ttl_sec,
@@ -1733,7 +1835,7 @@ class IncidentFirstResponder:
             }
             value = json.dumps(finalize_command(command)).encode('utf-8')
             key = bytearray(host, encoding='utf-8')
-            partition = self.dnet_partition_map.get(dnet, -1)
+            partition = self._dnet_partition(dnet, host)
             if self._producer is not None:
                 self._producer.send(topic=self.topic_commands, value=value, key=key)
             if partition < 0:
@@ -2379,6 +2481,17 @@ class IncidentFirstResponder:
                 f'of bot commands: app builds are never in the baseline]'
             )
             resolved = [ua for ua in resolved if ua not in in_app]
+        common = [ua for ua in resolved if is_browser_ua(ua) and self.is_common_ua(ua)]
+        if common:
+            self.logger.warning(
+                f"[FIRST_RESPONDER] Dropping {rec['action']} for common browser UA(s) host={host}: {common}"
+            )
+            rec['reasoning'] = (
+                rec.get('reasoning', '') +
+                f' [auto-removed {len(common)} common browser UA(s): seen on {COMMON_UA_MIN_HOST_PCT:.0f}%+ '
+                f'of busy Deflect sites, real readers]'
+            )
+            resolved = [ua for ua in resolved if ua not in common]
         browser = [ua for ua in resolved if is_browser_ua(ua)]
         attack_fps = [
             s['fingerprint'] for s in fingerprint_stats or []
@@ -2890,12 +3003,13 @@ class IncidentFirstResponder:
                 """, (host,))
                 already_active = cur.fetchone() is not None
             if not already_active:
-                ttl_sec = self.challenge_all_ttl_minutes * 60
+                ttl_min = self._challenge_all_ttl_minutes(conn, host, self.challenge_all_ttl_minutes)
+                ttl_sec = ttl_min * 60
                 self.logger.warning(
                     f"[FIRST_RESPONDER] challenge_all triggered: host={host} "
                     f"spike={spike_ratio:.1f}x immature={immature_ratio*100:.0f}% "
                     f"challenge_count={incident.get('challenge_count', 0)} "
-                    f"ttl={self.challenge_all_ttl_minutes}min"
+                    f"ttl={ttl_min}min"
                 )
                 self._save_action(conn, incident_id, host, {
                     'action': 'challenge_all',
@@ -2906,7 +3020,7 @@ class IncidentFirstResponder:
                         f"immature_ratio={immature_ratio*100:.0f}% — ML cannot score 1-req-per-IP bots. "
                         f"Too distributed to block by ASN/UA — JS wall for all traffic."
                     ),
-                    'ttl_minutes': self.challenge_all_ttl_minutes,
+                    'ttl_minutes': ttl_min,
                 })
                 self._send_challenge_all(
                     conn, host, ttl_sec,
@@ -2972,6 +3086,9 @@ class IncidentFirstResponder:
         rec = self._resolve_ua_targets(rec, ua_stats, host, fingerprint_stats)
         rec = self._enforce_consistency(rec, active_actions)
         rec = self._flag_injection(rec, host, injection_like(asn_stats, ua_stats))
+        if rec.get('action') == 'challenge_all':
+            rec['ttl_minutes'] = self._challenge_all_ttl_minutes(
+                conn, host, rec.get('ttl_minutes', self.ttl_minutes))
         self._llm_last_action[host] = rec.get('action', '')
         self._save_action(conn, incident_id, host, rec)
         self._dispatch_banjax_action(host, rec, incident_id, conn=conn)
@@ -3170,6 +3287,9 @@ class IncidentFirstResponder:
         rec = self._resolve_ua_targets(rec, ua_stats, host, fingerprint_stats)
         rec = self._enforce_consistency(rec, active_actions)
         rec = self._flag_injection(rec, host, injection_like(asn_stats, url_stats, ua_stats))
+        if rec.get('action') == 'challenge_all':
+            rec['ttl_minutes'] = self._challenge_all_ttl_minutes(
+                conn, host, rec.get('ttl_minutes', self.ttl_minutes))
         self._save_action(conn, incident_id, host, rec)
         self._dispatch_banjax_action(host, rec, incident_id, conn=conn)
         # Mark processed only when incident is closed — active incidents are re-analyzed each cycle
@@ -3283,6 +3403,16 @@ class IncidentFirstResponder:
                     except Exception:
                         conn.rollback()
                         self.logger.exception("[ALTCHA_CLICK] follow-up failed")
+                try:
+                    self._refresh_common_uas(conn)
+                except Exception:
+                    conn.rollback()
+                    self.logger.exception("[FIRST_RESPONDER] common UA refresh failed")
+                try:
+                    self._renew_challenge_all_open_incidents(conn)
+                except Exception:
+                    conn.rollback()
+                    self.logger.exception("[FIRST_RESPONDER] challenge_all renewal failed")
                 try:
                     self._chronic_click_scan(conn)
                 except Exception:

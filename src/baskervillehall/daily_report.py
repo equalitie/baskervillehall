@@ -349,8 +349,32 @@ class DailyReport:
         if isinstance(data.get('big_incidents'), list):
             for row in data['big_incidents']:
                 row['opted_out'] = is_host_opted_out(row.get('host'))
+        data['unmapped_dnet'] = self._unmapped_dnet(conn)
         data['blocks_disabled'] = BLOCKS_DISABLED
         return data
+
+    def _unmapped_dnet(self, conn):
+        """Hosts that got First Responder actions in the last day while their dnet has no partition in
+        DNET_PARTITION_MAP: those commands never reach the host's edges (a site on a new dnet,
+        Nov 26-30, 2026)."""
+        try:
+            mapped = list(json.loads(os.environ.get('DNET_PARTITION_MAP', '{}')))
+        except ValueError:
+            return {'error': 'DNET_PARTITION_MAP is not valid JSON'}
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT d.host, d.dnet, count(*) AS actions
+                    FROM first_responder_actions a JOIN host_dnet d ON d.host = a.host
+                    WHERE a.created_at >= now() - interval '1 day'
+                      AND a.action NOT IN ('monitor_only', 'raise_threshold')
+                      AND NOT (d.dnet = ANY(%s))
+                    GROUP BY d.host, d.dnet ORDER BY actions DESC LIMIT 20""", (mapped,))
+                cols = [c[0] for c in cur.description]
+                return [dict(zip(cols, r)) for r in cur.fetchall()]
+        except Exception as e:
+            conn.rollback()
+            return {'error': str(e)[:200]}
 
     # -------------------------------------------------------------- severity
     @staticmethod
@@ -380,6 +404,10 @@ class DailyReport:
                 add(URGENT, f"{c['n']} {c['command_type_name']} commands sent while blocks are disabled")
         if not commands and isinstance(data.get('commands'), list):
             add(URGENT, "no commands sent in 24 h: the predictor may be down")
+        for r in data.get('unmapped_dnet') or []:
+            if isinstance(r, dict) and r.get('host'):
+                add(WARNING, f"{r['host']}: {r['actions']} First Responder action(s) on dnet {r['dnet']!r}, which has "
+                             f"no Kafka partition in DNET_PARTITION_MAP: they did not reach the site's edges")
 
         actions = data.get('actions') if isinstance(data.get('actions'), list) else []
         if t.get('incidents_24h') and not actions:
