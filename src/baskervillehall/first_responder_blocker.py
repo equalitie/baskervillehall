@@ -107,8 +107,8 @@ class FirstResponderBlocker:
                 # Tool/bot UAs of block_ua are enforced natively by banjax. Here:
                 # - verifiable crawler UAs (Googlebot, Bingbot...): only from unverified IPs;
                 # - block_ua_fingerprint: browser UAs only together with the attack's fingerprints.
-                if action not in ('block_asn', 'block_country', 'block_ua', 'block_ua_fingerprint',
-                                  'challenge_ua', 'challenge_ua_fingerprint'):
+                if action not in ('block_asn', 'challenge_asn', 'block_country', 'block_ua',
+                                  'block_ua_fingerprint', 'challenge_ua', 'challenge_ua_fingerprint'):
                     continue
                 targets = {t.strip() for t in (target_str or '').split('|') if t.strip()}
                 fingerprints = {t[len(FINGERPRINT_TARGET_PREFIX):] for t in targets
@@ -218,6 +218,10 @@ class FirstResponderBlocker:
 
             if action == 'block_asn' and asn_name and asn_name in target:
                 hit = True
+            elif action == 'challenge_asn' and asn_name and asn_name in target:
+                # the attack's networks instead of the whole site (incident_first_responder)
+                hit = True
+                command_name = 'challenge_ip'
             elif action == 'block_country' and country and country in target:
                 hit = True
 

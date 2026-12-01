@@ -218,12 +218,27 @@ ALTCHA_CLICK_COOLDOWN_MINUTES = 15   # per host + UA; a re-send resets the visit
 # until the next renewal (tapol.org, Nov 16 05:53: an hour without the challenge). So a renewal
 # within this many seconds after the previous expiry waits until then.
 CHALLENGE_ALL_RENEW_GAP_SECONDS = int(os.environ.get('FIRST_RESPONDER_CHALLENGE_ALL_RENEW_GAP_SECONDS', '120'))
-# A challenge_all for a host that already had one in the last CHALLENGE_ALL_REPEAT_HOURS gets twice
-# the previous TTL, up to CHALLENGE_ALL_MAX_TTL_MINUTES, and one that expires while the host's
-# incident is still open is renewed. With 30-minute TTLs a 2-hour attack had two gaps (Nov 27,
-# 2026: 36 minutes, then 4 minutes with 18,854 origin errors).
-CHALLENGE_ALL_REPEAT_HOURS = 2
-CHALLENGE_ALL_MAX_TTL_MINUTES = 360
+# challenge_all stops link previews, RSS readers, monitors and apps along with the bots (Nov 24-30,
+# 2026: 1,615 site-hours on 415 sites, one site 46% of the week while its origin was fine). The
+# rule sends it only while the origin suffers (origin_health down or ORIGIN_STRESS_RATE500 5xx in
+# the last ORIGIN_STRESS_MINUTES) or the spike is CHALLENGE_ALL_ALWAYS_SPIKE x or more; otherwise
+# the LLM decides. One that expires while the incident is open and the origin still suffers is
+# renewed (a 2-hour attack had a 4-minute gap with 18,854 origin errors, Nov 27, 2026).
+CHALLENGE_ALL_ALWAYS_SPIKE = float(os.environ.get('FIRST_RESPONDER_CHALLENGE_ALL_ALWAYS_SPIKE', '100'))
+ORIGIN_STRESS_MINUTES = 20
+ORIGIN_STRESS_RATE500 = 0.2
+ORIGIN_STRESS_MIN_HITS = 50
+CHALLENGE_ALL_RENEW_LOOKBACK_HOURS = 2
+# After this many challenge_all for a host in 24 h the attack is not stopped by it: an extreme spike
+# alone no longer sends another, only a suffering origin does (one site had 143 in a week).
+CHALLENGE_ALL_MAX_PER_DAY = 6
+# Instead of challenge_all while the origin is fine: challenge only the networks the attack comes
+# from. Networks with CHALLENGE_ASN_MIN_PCT % of the incident's bot commands each and under
+# CHALLENGE_ASN_MAX_NORMAL_PCT % of the host's normal traffic, together CHALLENGE_ASN_MIN_TOTAL_PCT %
+# or more. first_responder_blocker challenges each IP from them (not the site's main country).
+CHALLENGE_ASN_MIN_PCT = 5.0
+CHALLENGE_ASN_MAX_NORMAL_PCT = 2.0
+CHALLENGE_ASN_MIN_TOTAL_PCT = 60.0
 # A browser UA seen on this many % of the busy Deflect hosts in the last 24 h is a common browser:
 # real readers, not a botnet signature. It gets no one-click AltCha and no UA+fingerprint
 # challenge (Nov 27, 2026: Android "10; K" Chrome/158 and Windows Chrome/158 were clicked during
@@ -1280,25 +1295,45 @@ class IncidentFirstResponder:
     def is_common_ua(self, ua):
         return ua in getattr(self, '_common_uas', ())
 
-    def _challenge_all_ttl_minutes(self, conn, host, base_minutes):
-        """base_minutes, or twice the TTL of a challenge_all sent for host in the last
-        CHALLENGE_ALL_REPEAT_HOURS, capped at CHALLENGE_ALL_MAX_TTL_MINUTES."""
+    def _origin_stressed(self, conn, host):
+        """Reason string if the host's origin suffers now (see ORIGIN_STRESS_*), else None."""
         if conn is None:
-            return base_minutes
+            return None
         with conn.cursor() as cur:
-            cur.execute("""
-                SELECT ttl_minutes FROM first_responder_actions
-                WHERE host = %s AND action = 'challenge_all'
-                  AND created_at > NOW() - INTERVAL '1 hour' * %s
-                ORDER BY created_at DESC LIMIT 1""", (host, CHALLENGE_ALL_REPEAT_HOURS))
-            row = cur.fetchone()
-        if not row or not row[0]:
-            return base_minutes
-        return min(max(base_minutes, 2 * int(row[0])), CHALLENGE_ALL_MAX_TTL_MINUTES)
+            cur.execute("""SELECT count(*) FROM origin_health WHERE host = %s AND is_down
+                           AND checked_at > NOW() - INTERVAL '1 minute' * %s""", (host, ORIGIN_STRESS_MINUTES))
+            down = cur.fetchone()[0]
+            cur.execute("""SELECT COALESCE(SUM(total_hits), 0), COALESCE(SUM(total_errors), 0) FROM origin_uptime
+                           WHERE host = %s AND window_end > (NOW() AT TIME ZONE 'UTC') - INTERVAL '1 minute' * %s""",
+                        (host, ORIGIN_STRESS_MINUTES))
+            hits, errors = cur.fetchone()
+        if down:
+            return f'origin down in {down} check(s) in the last {ORIGIN_STRESS_MINUTES} min'
+        if hits >= ORIGIN_STRESS_MIN_HITS and errors >= ORIGIN_STRESS_RATE500 * hits:
+            return f'origin 5xx {errors}/{hits} in the last {ORIGIN_STRESS_MINUTES} min'
+        return None
+
+    def _challenge_all_count_24h(self, conn, host):
+        with conn.cursor() as cur:
+            cur.execute("""SELECT count(*) FROM first_responder_actions WHERE host = %s
+                           AND action = 'challenge_all' AND created_at > NOW() - INTERVAL '24 hours'""", (host,))
+            return cur.fetchone()[0]
+
+    def _attack_asns(self, conn, incident_id, host):
+        """ASN names the attack comes from (see CHALLENGE_ASN_*), or [] when they do not cover it."""
+        asn_stats = self._get_asn_stats(conn, incident_id)
+        with conn.cursor() as cur:
+            cur.execute("SELECT asn_name, pct FROM host_asn_stats WHERE host = %s", (host,))
+            normal = {r[0]: float(r[1] or 0) for r in cur.fetchall()}
+        picked = [a for a in asn_stats if a['asn_name'] and a['pct'] >= CHALLENGE_ASN_MIN_PCT
+                  and normal.get(a['asn_name'], 0.0) < CHALLENGE_ASN_MAX_NORMAL_PCT]
+        if sum(a['pct'] for a in picked) < CHALLENGE_ASN_MIN_TOTAL_PCT:
+            return []
+        return [a['asn_name'] for a in picked]
 
     def _renew_challenge_all_open_incidents(self, conn):
         """A challenge_all that expires within the next minute while the host's incident is still
-        open is renewed (doubled TTL; the send waits for the previous expiry, see
+        open and its origin still suffers is renewed (the send waits for the previous expiry, see
         CHALLENGE_ALL_RENEW_GAP_SECONDS)."""
         with conn.cursor() as cur:
             cur.execute("""
@@ -1307,7 +1342,7 @@ class IncidentFirstResponder:
                 JOIN incidents i ON i.host = a.host AND i.ended_at IS NULL
                                 AND i.started_at > NOW() - INTERVAL '24 hours'
                 WHERE a.action = 'challenge_all' AND a.created_at > NOW() - INTERVAL '1 hour' * %s
-                ORDER BY a.host, a.expires_at DESC""", (CHALLENGE_ALL_MAX_TTL_MINUTES / 60 + 1,))
+                ORDER BY a.host, a.expires_at DESC""", (CHALLENGE_ALL_RENEW_LOOKBACK_HOURS,))
             rows = cur.fetchall()
         now = datetime.now(timezone.utc)
         for host, expires_at, incident_id in rows:
@@ -1315,12 +1350,16 @@ class IncidentFirstResponder:
                 continue
             if is_host_whitelisted(host):
                 continue
-            ttl = self._challenge_all_ttl_minutes(conn, host, self.challenge_all_ttl_minutes)
+            stressed = self._origin_stressed(conn, host)
+            if not stressed:
+                continue
+            ttl = self.challenge_all_ttl_minutes
             self.logger.warning(f"[FIRST_RESPONDER] challenge_all renewal: host={host} incident_id={incident_id} "
-                                f"still open, previous expires {expires_at:%H:%M:%S}, ttl={ttl}min")
+                                f"still open, {stressed}, previous expires {expires_at:%H:%M:%S}, ttl={ttl}min")
             self._save_action(conn, incident_id, host, {
                 'action': 'challenge_all', 'target': [host], 'confidence': 'high',
-                'reasoning': 'Renewal: the incident is still open when the previous challenge_all expires.',
+                'reasoning': f'Renewal: the incident is still open and the {stressed} when the previous '
+                             f'challenge_all expires.',
                 'ttl_minutes': ttl,
             })
             self._send_challenge_all(conn, host, ttl * 60, f'incident_id={incident_id} renewal')
@@ -1697,7 +1736,7 @@ class IncidentFirstResponder:
                     challenge_all_active = cur.fetchone() is not None
 
                 if not challenge_all_active:
-                    ttl_min = self._challenge_all_ttl_minutes(conn, host, self.challenge_all_ttl_minutes)
+                    ttl_min = self.challenge_all_ttl_minutes
                     ttl_sec = ttl_min * 60
                     self.logger.warning(
                         f"[CLUSTER_RESPONDER] challenge_all triggered: host={host} "
@@ -3002,8 +3041,35 @@ class IncidentFirstResponder:
                     LIMIT 1
                 """, (host,))
                 already_active = cur.fetchone() is not None
+            stressed = None if already_active else self._origin_stressed(conn, host)
+            extreme = (spike_ratio >= CHALLENGE_ALL_ALWAYS_SPIKE
+                       and self._challenge_all_count_24h(conn, host) < CHALLENGE_ALL_MAX_PER_DAY)
+            if not already_active and not stressed and not extreme:
+                asns = self._attack_asns(conn, incident_id, host)
+                if asns:
+                    self.logger.warning(
+                        f"[FIRST_RESPONDER] challenge_asn instead of challenge_all: host={host} "
+                        f"spike={spike_ratio:.1f}x, origin fine, attack networks {asns}")
+                    self._save_action(conn, incident_id, host, {
+                        'action': 'challenge_asn',
+                        'target': asns,
+                        'confidence': 'high',
+                        'reasoning': (
+                            f"Distributed single-request botnet (spike={spike_ratio:.1f}x, immature="
+                            f"{immature_ratio*100:.0f}%) from networks that are not in the site's normal "
+                            f"traffic, origin fine: each IP from them is challenged, the rest of the site "
+                            f"stays open (challenge_all stops link previews, feeds and monitors)."
+                        ),
+                        'ttl_minutes': self.challenge_all_ttl_minutes,
+                    })
+                    self._mark_processed(conn, incident_id)
+                    return
+                self.logger.info(
+                    f"[FIRST_RESPONDER] challenge_all rule skipped: host={host} spike={spike_ratio:.1f}x, "
+                    f"origin fine, no dominant attack networks; the LLM decides")
+                already_active = True  # fall through to the LLM below
             if not already_active:
-                ttl_min = self._challenge_all_ttl_minutes(conn, host, self.challenge_all_ttl_minutes)
+                ttl_min = self.challenge_all_ttl_minutes
                 ttl_sec = ttl_min * 60
                 self.logger.warning(
                     f"[FIRST_RESPONDER] challenge_all triggered: host={host} "
@@ -3018,7 +3084,8 @@ class IncidentFirstResponder:
                     'reasoning': (
                         f"Distributed single-request botnet: spike={spike_ratio:.1f}x, "
                         f"immature_ratio={immature_ratio*100:.0f}% — ML cannot score 1-req-per-IP bots. "
-                        f"Too distributed to block by ASN/UA — JS wall for all traffic."
+                        f"Too distributed to block by ASN/UA — JS wall for all traffic. "
+                        f"{stressed or 'Extreme spike'}."
                     ),
                     'ttl_minutes': ttl_min,
                 })
@@ -3086,9 +3153,6 @@ class IncidentFirstResponder:
         rec = self._resolve_ua_targets(rec, ua_stats, host, fingerprint_stats)
         rec = self._enforce_consistency(rec, active_actions)
         rec = self._flag_injection(rec, host, injection_like(asn_stats, ua_stats))
-        if rec.get('action') == 'challenge_all':
-            rec['ttl_minutes'] = self._challenge_all_ttl_minutes(
-                conn, host, rec.get('ttl_minutes', self.ttl_minutes))
         self._llm_last_action[host] = rec.get('action', '')
         self._save_action(conn, incident_id, host, rec)
         self._dispatch_banjax_action(host, rec, incident_id, conn=conn)
@@ -3287,9 +3351,6 @@ class IncidentFirstResponder:
         rec = self._resolve_ua_targets(rec, ua_stats, host, fingerprint_stats)
         rec = self._enforce_consistency(rec, active_actions)
         rec = self._flag_injection(rec, host, injection_like(asn_stats, url_stats, ua_stats))
-        if rec.get('action') == 'challenge_all':
-            rec['ttl_minutes'] = self._challenge_all_ttl_minutes(
-                conn, host, rec.get('ttl_minutes', self.ttl_minutes))
         self._save_action(conn, incident_id, host, rec)
         self._dispatch_banjax_action(host, rec, incident_id, conn=conn)
         # Mark processed only when incident is closed — active incidents are re-analyzed each cycle

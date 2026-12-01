@@ -49,28 +49,73 @@ def _responder():
     return r
 
 
-def test_first_challenge_all_keeps_base_ttl():
-    assert _responder()._challenge_all_ttl_minutes(_Conn([]), 'example.org', 30) == 30
+class _SeqConn:
+    """Answers each fetchone/fetchall with the next scripted result."""
+    def __init__(self, *results):
+        self.results = list(results)
+
+    def cursor(self):
+        conn = self
+
+        class C(_Cur):
+            def fetchone(self_):
+                return conn.results.pop(0)
+
+            def fetchall(self_):
+                return conn.results.pop(0)
+        return C([])
+
+    def commit(self):
+        pass
 
 
-def test_repeated_challenge_all_doubles_up_to_the_cap():
+def test_origin_stress():
     r = _responder()
-    assert r._challenge_all_ttl_minutes(_Conn([(30,)]), 'example.org', 30) == 60
-    assert r._challenge_all_ttl_minutes(_Conn([(120,)]), 'example.org', 30) == 240
-    assert r._challenge_all_ttl_minutes(_Conn([(240,)]), 'example.org', 30) == fr.CHALLENGE_ALL_MAX_TTL_MINUTES
+    assert r._origin_stressed(_SeqConn((0,), (1000, 10)), 'example.org') is None
+    assert 'down' in r._origin_stressed(_SeqConn((2,), (0, 0)), 'example.org')
+    assert '5xx' in r._origin_stressed(_SeqConn((0,), (1000, 300)), 'example.org')
+    assert r._origin_stressed(_SeqConn((0,), (20, 20)), 'example.org') is None  # too few hits
 
 
-def test_challenge_all_expiring_during_open_incident_is_renewed():
+def test_renewal_only_while_origin_suffers():
     r = _responder()
     saved, sent = [], []
     r._save_action = lambda conn, incident_id, host, rec: saved.append((incident_id, rec['ttl_minutes']))
     r._send_challenge_all = lambda conn, host, ttl_seconds, reason: sent.append((host, ttl_seconds))
-    r._challenge_all_ttl_minutes = lambda conn, host, base: 60
+    r._origin_stressed = lambda conn, host: 'origin 5xx 300/1000' if host == 'sick.org' else None
     soon = datetime.now(timezone.utc) + timedelta(seconds=30)
     later = datetime.now(timezone.utc) + timedelta(minutes=20)
-    r._renew_challenge_all_open_incidents(_Conn([('example.org', soon, 7), ('other.org', later, 8)]))
-    assert saved == [(7, 60)]
-    assert sent == [('example.org', 3600)]
+    r._renew_challenge_all_open_incidents(_Conn([('sick.org', soon, 7), ('fine.org', soon, 8), ('other.org', later, 9)]))
+    assert saved == [(7, 30)]
+    assert sent == [('sick.org', 1800)]
+
+
+def test_attack_asns_are_networks_absent_from_normal_traffic():
+    r = _responder()
+    r._get_asn_stats = lambda conn, incident_id: [
+        {'asn_name': 'M247 Europe SRL', 'pct': 35.0}, {'asn_name': 'Datacamp Limited', 'pct': 27.0},
+        {'asn_name': 'Google LLC', 'pct': 20.0}, {'asn_name': 'Tiny Net', 'pct': 2.0}]
+    normal = [('Google LLC', 89.8), ('Datacamp Limited', 0.8)]
+    assert r._attack_asns(_SeqConn(normal), 1, 'example.org') == ['M247 Europe SRL', 'Datacamp Limited']
+    # the site's own audience network dominating is not an attack network
+    r._get_asn_stats = lambda conn, incident_id: [{'asn_name': 'Google LLC', 'pct': 80.0}]
+    assert r._attack_asns(_SeqConn(normal), 1, 'example.org') == []
+
+
+def test_blocker_challenges_ips_from_attack_networks():
+    from baskervillehall.first_responder_blocker import FirstResponderBlocker
+    b = object.__new__(FirstResponderBlocker)
+    b._static_ua_blocks, b._fingerprints, b._blocked_ips = {}, {}, {}
+    b._actions = {'example.org': {'action': 'challenge_asn', 'target': {'M247 Europe SRL'},
+                                  'fingerprints': set(), 'crawlers': set()}}
+    sent = []
+    b._send_block = lambda host, ip, country, asn, action, dnet, ua, command_name='block_ip', **kw: \
+        sent.append((ip, command_name))
+    assert b.process('example.org', '1.2.3.4', 'DE', 'M247 Europe SRL', 'US')
+    assert not b.process('example.org', '5.6.7.8', 'US', 'Comcast', 'US')
+    # the site's main country is never touched
+    assert not b.process('example.org', '9.9.9.9', 'US', 'M247 Europe SRL', 'US')
+    assert sent == [('1.2.3.4', 'challenge_ip')]
 
 
 def test_common_browser_ua_is_not_fingerprinted():
