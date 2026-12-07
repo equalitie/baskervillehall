@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS session_scores (
     ts                TIMESTAMPTZ NOT NULL DEFAULT now(),
     host              TEXT        NOT NULL,
     ip                TEXT        NOT NULL,
-    session_id        TEXT,
+    session_id        TEXT,       -- the session cookie or '-': sessions.session_cookie
+    session_start     TIMESTAMP,  -- with host, ip and session_id: the row in sessions
     baskerville_score INTEGER,
     prediction_if     BOOLEAN,
     prediction_ae     BOOLEAN,
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS session_scores (
     ua                TEXT
 );
 CREATE INDEX IF NOT EXISTS session_scores_ts ON session_scores (ts);
+ALTER TABLE session_scores ADD COLUMN IF NOT EXISTS session_start TIMESTAMP;
 """
 
 CLUSTER_CHECK_INTERVAL = 300    # seconds between checks per host
@@ -414,8 +416,9 @@ class BaskervillehallPredictor(object):
                     cur.execute(CREATE_SESSION_SCORES_SQL)
                     self._session_score_table_ready = True
                 psycopg2.extras.execute_values(cur, """
-                    INSERT INTO session_scores (host, ip, session_id, baskerville_score, prediction_if,
-                                                prediction_ae, num_requests, duration, llm_queued, ua)
+                    INSERT INTO session_scores (host, ip, session_id, session_start, baskerville_score,
+                                                prediction_if, prediction_ae, num_requests, duration,
+                                                llm_queued, ua)
                     VALUES %s""", rows, page_size=1000)
                 if int(now) % 3600 < SESSION_SCORE_FLUSH_SECONDS:
                     cur.execute("DELETE FROM session_scores WHERE ts < now() - interval '1 day' * %s",
@@ -2123,7 +2126,8 @@ Reply JSON only, no markdown:
                       and _llm_candidate and (_llm_score_in_range or _llm_ml_anomaly))
         if SESSION_SCORE_LOG_ENABLED and _llm_candidate:
             self._session_score_rows.append((
-                host, ip, session_id, int(baskerville_score), bool(prediction_if), bool(prediction_ae),
+                host, ip, session_id, session.get('start') or None, int(baskerville_score),
+                bool(prediction_if), bool(prediction_ae),
                 len(session.get('requests', [])), float(session.get('duration', 0) or 0),
                 bool(_llm_queue), (session.get('ua') or '')[:300]))
         if _llm_queue:
