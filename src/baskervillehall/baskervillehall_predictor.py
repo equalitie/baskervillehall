@@ -36,6 +36,30 @@ from baskervillehall.settings_deflect_api import SettingsDeflectAPI
 from baskervillehall.settings_postgres import SettingsPostgres
 from kafka.errors import NoBrokersAvailable
 from kafka.consumer.subscription_state import ConsumerRebalanceListener
+import psycopg2.extras
+
+# Classifier score of the sessions that could go to the session LLM (human, not bad_bot, enough
+# requests). The sessions table never gets this score (bot_score stays -1), so there was no way to
+# tell how many sessions sit in the grey zone or whether an LLM verdict adds anything to the score.
+SESSION_SCORE_LOG_ENABLED = os.environ.get('SESSION_SCORE_LOG_ENABLED', 'true').lower() == 'true'
+SESSION_SCORE_FLUSH_SECONDS = 60
+SESSION_SCORE_RETENTION_DAYS = 7
+CREATE_SESSION_SCORES_SQL = """
+CREATE TABLE IF NOT EXISTS session_scores (
+    ts                TIMESTAMPTZ NOT NULL DEFAULT now(),
+    host              TEXT        NOT NULL,
+    ip                TEXT        NOT NULL,
+    session_id        TEXT,
+    baskerville_score INTEGER,
+    prediction_if     BOOLEAN,
+    prediction_ae     BOOLEAN,
+    num_requests      INTEGER,
+    duration          REAL,
+    llm_queued        BOOLEAN,
+    ua                TEXT
+);
+CREATE INDEX IF NOT EXISTS session_scores_ts ON session_scores (ts);
+"""
 
 CLUSTER_CHECK_INTERVAL = 300    # seconds between checks per host
 CLUSTER_MIN_SESSIONS = 10       # minimum sessions to analyze
@@ -342,6 +366,9 @@ class BaskervillehallPredictor(object):
         )
 
         self._attack_response_mode: bool = attack_response_mode
+        self._session_score_rows: list = []
+        self._session_score_flushed = time_module.time()
+        self._session_score_table_ready = False
         self._attack_response_hosts: dict = {}  # host → spike_ratio
         self._first_responder_actions: dict = {}  # host → {'action': str, 'target': set[str]}
         self._blocked_fingerprints: set = set()  # fingerprint hashes to block immediately
@@ -367,6 +394,36 @@ class BaskervillehallPredictor(object):
         self._session_llm_cache: TTLCache = None  # ip → verdict, initialized in run()
         self._typesafe_client = None  # initialized lazily in worker
         self._cluster_llm_queue: Queue = None   # initialized in run()
+
+    def _flush_session_scores(self, force=False):
+        """Write buffered session_scores rows (main process, once a minute) and trim old ones."""
+        if not SESSION_SCORE_LOG_ENABLED or not self.postgres_connection:
+            self._session_score_rows = []
+            return
+        now = time_module.time()
+        if not force and now - self._session_score_flushed < SESSION_SCORE_FLUSH_SECONDS:
+            return
+        self._session_score_flushed = now
+        rows, self._session_score_rows = self._session_score_rows, []
+        if not rows:
+            return
+        try:
+            conn = psycopg2.connect(**self.postgres_connection)
+            with conn.cursor() as cur:
+                if not self._session_score_table_ready:
+                    cur.execute(CREATE_SESSION_SCORES_SQL)
+                    self._session_score_table_ready = True
+                psycopg2.extras.execute_values(cur, """
+                    INSERT INTO session_scores (host, ip, session_id, baskerville_score, prediction_if,
+                                                prediction_ae, num_requests, duration, llm_queued, ua)
+                    VALUES %s""", rows, page_size=1000)
+                if int(now) % 3600 < SESSION_SCORE_FLUSH_SECONDS:
+                    cur.execute("DELETE FROM session_scores WHERE ts < now() - interval '1 day' * %s",
+                                (SESSION_SCORE_RETENTION_DAYS,))
+            conn.commit()
+            conn.close()
+        except Exception:
+            self.logger.exception(f"[SESSION_SCORES] failed to write {len(rows)} rows")
 
     def _refresh_attack_response(self):
         """Poll Postgres incidents table to discover hosts currently under DDoS attack."""
@@ -2060,14 +2117,16 @@ Reply JSON only, no markdown:
         #   2) ML anomaly detected on human session (fallback when classifier is absent)
         _llm_score_in_range = self._session_llm_score_min <= baskerville_score <= self._session_llm_score_max
         _llm_ml_anomaly = prediction_if or prediction_ae
-        if (
-            self._session_llm_enabled
-            and self._session_llm_queue is not None
-            and human
-            and not session.get('bad_bot', False)
-            and len(session.get('requests', [])) >= self._session_llm_min_requests
-            and (_llm_score_in_range or _llm_ml_anomaly)
-        ):
+        _llm_candidate = (human and not session.get('bad_bot', False)
+                          and len(session.get('requests', [])) >= self._session_llm_min_requests)
+        _llm_queue = (self._session_llm_enabled and self._session_llm_queue is not None
+                      and _llm_candidate and (_llm_score_in_range or _llm_ml_anomaly))
+        if SESSION_SCORE_LOG_ENABLED and _llm_candidate:
+            self._session_score_rows.append((
+                host, ip, session_id, int(baskerville_score), bool(prediction_if), bool(prediction_ae),
+                len(session.get('requests', [])), float(session.get('duration', 0) or 0),
+                bool(_llm_queue), (session.get('ua') or '')[:300]))
+        if _llm_queue:
             try:
                 self._session_llm_queue.put_nowait({
                     'session': session,
@@ -2870,6 +2929,7 @@ Reply JSON only, no markdown:
                     ts_assign_report = datetime.utcnow()
 
                 self._refresh_attack_response()
+                self._flush_session_scores()
                 self._check_clusters(cluster_buffer, cluster_alerts, cluster_check_ts, cluster_llm_ts)
 
                 raw_messages = consumer.poll(timeout_ms=self.kafka_poll_timeout_ms, max_records=self.batch_size)
