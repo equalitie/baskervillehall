@@ -89,13 +89,17 @@ class ModelIO(object):
         bucket, prefix = self._split_s3_path(folder)
         if not prefix.endswith('/'):
             prefix += '/'
+        # Compare object keys, not path strings: keep comes without "s3://" while full paths had
+        # it, so the model just saved was deleted too and index.txt pointed at nothing (July to
+        # December 2026: the global classifier never loaded, many host models went missing).
+        _, keep_key = self._split_s3_path(keep)
         s3 = self._create_session()
         try:
             response = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
             for obj in response.get('Contents', []):
                 key = obj['Key']
                 full_path = f's3://{bucket}/{key}'
-                if key.endswith('.pkl') and full_path != keep:
+                if key.endswith('.pkl') and key != keep_key:
                     s3.delete_object(Bucket=bucket, Key=key)
                     self.logger.info(f'Deleted old model: {full_path}')
         except ClientError as e:
