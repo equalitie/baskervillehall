@@ -101,8 +101,8 @@ QUERIES = {
     # The biggest incident per host, with everything FR did for that host's incidents in the
     # last day (so the report can tell "no reaction" from "reacted").
     'big_incidents': """
-        SELECT b.host, b.id AS biggest_incident, b.started_at, b.ended_at, b.spike, b.peak_req_min,
-               b.challenge_count AS ml_flagged_sessions, b.incidents,
+        SELECT b.host, b.id AS biggest_incident, b.source, b.started_at, b.ended_at, b.spike, b.baseline,
+               b.peak_req_min, b.challenge_count AS ml_flagged_sessions, b.incidents,
                m.served, m.challenged, m.passed, m.blocked,
                round(100.0 * m.challenged / nullif(m.total, 0), 1) AS pct_challenged,
                round(100.0 * m.passed / nullif(m.passed + m.challenged, 0), 1) AS pct_passed,
@@ -114,8 +114,9 @@ QUERIES = {
                                FROM first_responder_actions a JOIN incidents j ON j.id = a.incident_id
                                WHERE j.host = b.host AND j.started_at >= now() - interval '1 day'
                                GROUP BY a.action) x), 'none') AS fr_actions
-        FROM (SELECT DISTINCT ON (host) host, id, started_at, ended_at,
-                     round(spike_ratio::numeric, 1) AS spike, traffic_peak_count AS peak_req_min,
+        FROM (SELECT DISTINCT ON (host) host, id, coalesce(source, 'spike_detector') AS source, started_at, ended_at,
+                     round(spike_ratio::numeric, 1) AS spike, round(baseline_avg::numeric, 2) AS baseline,
+                     traffic_peak_count AS peak_req_min,
                      challenge_count, count(*) OVER (PARTITION BY host) AS incidents
               FROM incidents
               WHERE started_at >= now() - interval '1 day' AND spike_ratio >= 20
@@ -273,7 +274,10 @@ BASKERVILLE_HOST_WHITELIST or opted out (we send them no commands), and for IPs 
 attempts, so don't read 0 as "the challenge failed". Never say a site IS vulnerable;
 say "likely" or "check".
 - An FR action means the command was sent, not that banjax applied it. Judge the effect only by
-what banjax did during the incident (big_incidents: pct_challenged = share of the host's requests
+what banjax did during the incident (big_incidents: spike and baseline belong to the same incident and
+measure what its source counts: traffic_spike = all requests, immature_spike = single-request sessions,
+spike_detector = Baskerville commands; so never compute a baseline or a request rate as peak_req_min /
+spike, quote the baseline column; pct_challenged = share of the host's requests
 answered with a challenge page, pct_passed = share of challenges passed). ml_flagged_sessions
 counts only sessions the ML predictor flagged; it is NOT the number of challenges, and 0 is normal
 for single-request bots, so never read 0 as "the challenge did nothing". Suggest checking the edge

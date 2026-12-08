@@ -1555,6 +1555,12 @@ class BaskervillehallSession(object):
                         self.debugging = self.is_debugging_mode(data)
                         host = message.key.decode('utf-8', errors='replace')
 
+                        # The site's own wp-cron: not a visitor, not counted, never challenged.
+                        if baskerville_rules.is_own_wp_cron(host, ua, data.get('client_url', '')):
+                            self.profile_stats['message_processing'] += (time_module.time() - msg_start)
+                            self.profile_stats['message_count'] += 1
+                            continue
+
                         # Compute TLS fingerprint once per request — used both for traffic
                         # stats counting and for per-request fingerprint blocking in
                         # FirstResponderBlocker (catches 1-req-per-IP bots that never

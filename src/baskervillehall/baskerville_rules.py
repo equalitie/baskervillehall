@@ -630,6 +630,25 @@ def is_activitypub_user_agent(user_agent: str) -> bool:
     return any(re.search(p, ua) for p in patterns)
 
 
+_OWN_WP_RE = re.compile(r'^WordPress/[\d.]+;\s*https?://(?:www\.)?([^/\s;]+)', re.IGNORECASE)
+
+
+def is_own_wp_cron(host: str, user_agent: str, url: str) -> bool:
+    """The site's own WordPress calling its /wp-cron.php (UA "WordPress/6.x; https://<the site>").
+    Not a visitor: on near-zero-traffic sites a 1-request-a-minute cron opened incidents, and it
+    got per-address challenges and bans (Dec 2026). Tied to /wp-cron.php, so a bot faking the UA
+    only skips the checks on that one path."""
+    if not url or not url.split('?', 1)[0].endswith('/wp-cron.php'):
+        return False
+    m = _OWN_WP_RE.match(user_agent or '')
+    if not m:
+        return False
+    site = m.group(1).lower()
+    host = (host or '').lower()
+    host = host[4:] if host.startswith('www.') else host
+    return site == host
+
+
 def is_fcrdns_bot_user_agent(user_agent: str) -> bool:
     """Returns True if the UA suggests a crawler verified via FCrDNS (Meta or Amazon).
     Note: facebookbot/facebot are Facebook link-preview crawlers, NOT the Meta AI training
