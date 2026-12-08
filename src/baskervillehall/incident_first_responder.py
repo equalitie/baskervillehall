@@ -245,6 +245,11 @@ CHALLENGE_ASN_MIN_TOTAL_PCT = 60.0
 # reader surges; 700 readers passed). Botnet UAs reach 12-17%, common ones 25-47%.
 COMMON_UA_MIN_HOST_PCT = 20.0
 COMMON_UA_BUSY_HOST_REQUESTS = 24000  # a day; hosts below are not counted
+# challenge_count counts Baskerville's own commands, so it means something only for spike_detector
+# incidents (built from those commands); traffic and single-request incidents have ~0 by design
+# (Nov 30 - Dec 7, 2026: 885 incidents on 239 sites skipped by it). Those need an absolute volume
+# instead: a 38x "spike" on a site with no baseline can be its own wp-cron.
+FR_MIN_PEAK = int(os.environ.get('FIRST_RESPONDER_MIN_PEAK', '100'))  # traffic_peak_count
 ALTCHA_CLICK_MAX_UAS = 2
 ALTCHA_CLICK_ACTION = 'altcha_click_ua'  # also excluded from the LLM re-analysis timer
 # Each re-send carries force_new and resets the visitors' cookies. When the UA still passes
@@ -1005,7 +1010,10 @@ class IncidentFirstResponder:
                 continue
             if total < ALTCHA_CLICK_MIN_REQUESTS or share < ALTCHA_CLICK_MIN_SHARE:
                 continue
-            if share < ALTCHA_CLICK_MIN_BASELINE_RATIO * normal.get(ua, 0.0):
+            # The host's own baseline learns a bot that stays for days (a single Chrome/145 headless
+            # farm on one site, Dec 2026); common browsers are kept out by is_common_ua above, so
+            # the baseline is only the fallback when that list is not loaded yet.
+            if not getattr(self, '_common_uas', None) and share < ALTCHA_CLICK_MIN_BASELINE_RATIO * normal.get(ua, 0.0):
                 continue
             if bot_pct.get(ua, 0.0) < ALTCHA_CLICK_MIN_BOT_PCT:
                 continue
@@ -3022,11 +3030,15 @@ class IncidentFirstResponder:
 
         # challenge_all: rule-based trigger, no LLM needed.
         # Fires when the botnet is too distributed to block by ASN/UA and ML can't score sessions.
-        # Condition: spike_ratio high + almost all sessions are single-request bots + ML blind.
+        # Condition: spike_ratio high + almost all sessions are single-request bots + ML blind,
+        # the incident still open (after its end a site-wide challenge only hits readers: 54% of
+        # these fired late, Nov 30 - Dec 7, 2026) and a real volume (FR_MIN_PEAK).
         spike_ratio = max(incident.get('traffic_peak_ratio', 0.0) or 0.0, incident.get('spike_ratio', 0.0) or 0.0)
         immature_ratio = incident.get('immature_ratio')
         if (
-            self.challenge_all_spike_ratio > 0
+            incident.get('ended_at') is None
+            and incident.get('traffic_peak_count', 0) >= FR_MIN_PEAK
+            and self.challenge_all_spike_ratio > 0
             and spike_ratio >= self.challenge_all_spike_ratio
             and immature_ratio is not None
             and immature_ratio >= self.challenge_all_immature_ratio
@@ -3240,17 +3252,21 @@ class IncidentFirstResponder:
 
         # Low challenge_count means ML scored few sessions (e.g. single-request bots), not
         # that there is no attack — a strong spike is analysed regardless.
-        if (incident['challenge_count'] < self.min_challenge_count
-                and incident['spike_ratio'] < self.challenge_count_bypass_spike_ratio):
-            self.logger.info(
-                f"[FIRST_RESPONDER] Skipping incident_id={incident_id} host={host} "
-                f"challenge_count={incident['challenge_count']} < min={self.min_challenge_count}"
-            )
+        if incident.get('source', 'spike_detector') == 'spike_detector':
+            too_small = (incident['challenge_count'] < self.min_challenge_count
+                         and incident['spike_ratio'] < self.challenge_count_bypass_spike_ratio)
+            why = f"challenge_count={incident['challenge_count']} below minimum {self.min_challenge_count}"
+        else:
+            too_small = incident.get('traffic_peak_count', 0) < FR_MIN_PEAK
+            why = (f"peak {incident.get('traffic_peak_count', 0)} below minimum {FR_MIN_PEAK} "
+                   f"(baseline {incident['baseline_avg']:.1f})")
+        if too_small:
+            self.logger.info(f"[FIRST_RESPONDER] Skipping incident_id={incident_id} host={host}: {why}")
             self._save_action(conn, incident_id, host, {
                 'action': 'monitor_only',
                 'target': [],
                 'confidence': 'low',
-                'reasoning': f"Skipped: challenge_count={incident['challenge_count']} below minimum {self.min_challenge_count}",
+                'reasoning': f"Skipped: {why}",
                 'ttl_minutes': self.ttl_minutes,
             })
             self._mark_processed(conn, incident_id)

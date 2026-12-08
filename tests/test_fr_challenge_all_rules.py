@@ -142,3 +142,16 @@ def test_daily_report_warns_about_unmapped_dnet():
     data = {'unmapped_dnet': [{'host': 'example.org', 'dnet': 'geneva', 'actions': 14}]}
     level, reasons = DailyReport.severity(data)
     assert any('example.org' in r['reason'] and 'geneva' in r['reason'] for r in reasons)
+
+
+def test_click_ignores_a_baseline_that_learned_the_bot():
+    farm = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36'
+    r = _responder()
+    r._get_ua_stats = lambda conn, incident_id: [{'ua': farm, 'pct': 70.0}]
+    r._get_normal_ua_traffic = lambda conn, host: {farm: 30.0}   # the site's baseline already contains the farm
+    rows = lambda: _SeqConn((1000,), [(farm, 600, 500, 100)])
+    incident = {'id': 1, 'host': 'example.org'}
+    r._common_uas = {WIN}                                         # the farm UA is not a common browser
+    assert [c['ua'] for c in r._altcha_click_candidates(rows(), incident)] == [farm]
+    r._common_uas = set()                                         # list not loaded: fall back to the baseline
+    assert r._altcha_click_candidates(rows(), incident) == []
