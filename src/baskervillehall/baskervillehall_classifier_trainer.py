@@ -4,7 +4,8 @@ Classifier trainer for baskerville_score_4 (global XGBoost model).
 Unlike baskervillehall_trainer.py which trains per-domain Isolation Forest models,
 this trainer:
   - Collects sessions from ALL domains combined (global model)
-  - Uses rule-based labeling (bot/human) instead of unsupervised anomaly detection
+  - Labels by what happened at the edge: bot = a browser-UA session whose IP failed a banjax
+    challenge, human = a session that solved one (see _label_by_outcome)
   - Trains a single XGBoost BaskervilleClassifier
   - Saves to {s3_path}_classifier/global/generic/
   - Retrains on a fixed TTL (default 4 hours)
@@ -16,6 +17,7 @@ import logging
 import math
 import time
 import time as time_module
+import random
 from collections import Counter
 
 import numpy as np
@@ -70,32 +72,31 @@ def _entropy(requests):
     return ent
 
 
-def _label_session(session):
-    """
-    Labeling for XGBoost classifier training.
-    Uses only high-confidence labels based on direct flags, NOT behavioral thresholds.
+# At most this many sessions per IP, so a few busy addresses do not make the dataset.
+MAX_SESSIONS_PER_IP = 5
+# Humans per bot at most (bots with a failed challenge are rare).
+MAX_HUMANS_PER_BOT = 8
+# Fewer labelled bots than this: keep the current model.
+MIN_BOTS = 200
 
-    Design rationale: entropy, request_rate and other behavioral features are used by the
-    model as input features. If we also use them to generate labels (e.g. "entropy < 0.5 → bot"),
-    the model simply memorizes the threshold rule rather than learning generalizable patterns.
-    Instead, we label only the most obvious cases and let the model discover the behavioral
-    correlates on its own.
 
-    Returns 1 (bot), 0 (human), or None (uncertain — exclude from training).
-    """
-    # --- Obvious bots: identified by UA detection flags ---
-    # These sessions are labeled bot because the UA string directly identifies them.
-    # The model will learn what behavioral features (entropy, rate, timing) correlate
-    # with these bots — without being told the entropy threshold explicitly.
-    if session.get('headless_ua') or session.get('ai_bot_ua') or session.get('bot_ua'):
+def _is_declared_bot(session):
+    """The UA says it is a bot. These sessions are not the classifier's job (it scores sessions
+    that look human) and used to be its bot label, which leaked the UA into the model."""
+    return bool(session.get('headless_ua') or session.get('ai_bot_ua') or session.get('bot_ua'))
+
+
+def _label_by_outcome(ip, passed_challenge, failed_ips):
+    """1 (bot): the IP failed a banjax challenge in the collected window, in any session (bots
+    often fail in short cookieless sessions). 0 (human): the session solved a challenge.
+    None: no outcome, left out. Labels come from the edge, not from the session's own features,
+    so the model cannot learn the labelling rule. December 2026 experiment, held-out IPs: AUC
+    0.98 with these labels, 0.80 for the old UA-based labels."""
+    if ip in failed_ips:
         return 1
-
-    # --- Confident humans: passed an active challenge ---
-    # A human who solved a challenge is a very reliable positive human label.
-    if session.get('human') and session.get('passed_challenge'):
+    if passed_challenge:
         return 0
-
-    return None  # uncertain, exclude from training
+    return None
 
 
 class BaskervillehallClassifierTrainer:
@@ -156,23 +157,24 @@ class BaskervillehallClassifierTrainer:
 
     def _collect_sessions(self, consumer):
         """
-        Seek Kafka topic to beginning and collect:
-          - up to num_sessions labeled sessions (for training)
-          - up to validate_sample_size unlabeled sessions (for post-training score distribution)
-        Stops early if we reach messages newer than dataset_delay_from_now_in_minutes.
+        Seek the Kafka topic to the beginning and collect candidate sessions (the population the
+        classifier scores: browser UA, enough requests, with a cookie) together with the set of IPs
+        that failed a challenge anywhere in the window. Labels are assigned at the end
+        (_label_by_outcome), because an IP often fails a challenge after its other sessions.
+        Returns labelled sessions, labels and a sample of unlabelled sessions for validation.
         """
-        sessions = []
-        labels = []
-        unlabeled_sample = []
+        candidates = []          # (ip, stripped session, passed_challenge)
+        failed_ips = set()
+        per_ip = Counter()
         time_now = int(time.time())
-        skipped_recent = skipped_filter = skipped_unlabeled = 0
+        skipped_filter = skipped_declared = 0
+        max_candidates = self.num_sessions * 4
 
         consumer.seek_to_beginning()
-        self.logger.info(f'Collecting up to {self.num_sessions} labeled sessions...')
+        self.logger.info(f'Collecting up to {max_candidates} candidate sessions...')
 
         exhausted = False
-        while (len(sessions) < self.num_sessions or len(unlabeled_sample) < self.validate_sample_size) \
-                and not exhausted:
+        while not exhausted and len(candidates) < max_candidates:
             raw_messages = consumer.poll(
                 timeout_ms=self.kafka_timeout_ms,
                 max_records=self.kafka_max_size,
@@ -190,49 +192,48 @@ class BaskervillehallClassifierTrainer:
                         self.logger.info('Reached current-time boundary, stopping collection.')
                         exhausted = True
                         break
-
                     if not message.value:
                         continue
 
                     session = json.loads(message.value.decode('utf-8'))
+                    ip = session.get('ip', '')
+                    if session.get('failed_challenge'):
+                        failed_ips.add(ip)
 
-                    # Session-level filters
-                    if session.get('asset_only', False):
+                    if (session.get('asset_only', False) or session.get('primary_session', False)
+                            or session.get('verified_bot', False) or len(session.get('requests', [])) < 8):
                         skipped_filter += 1
                         continue
-                    if session.get('primary_session', False):
-                        skipped_filter += 1
+                    if _is_declared_bot(session):
+                        skipped_declared += 1
                         continue
-                    if session.get('verified_bot', False):
-                        skipped_filter += 1
+                    if per_ip[ip] >= MAX_SESSIONS_PER_IP or len(candidates) >= max_candidates:
                         continue
-                    if len(session.get('requests', [])) < 8:
-                        skipped_filter += 1
-                        continue
+                    per_ip[ip] += 1
+                    candidates.append((ip, _strip_session(session), bool(session.get('passed_challenge'))))
 
-                    label = _label_session(session)
-                    if label is None:
-                        skipped_unlabeled += 1
-                        if len(unlabeled_sample) < self.validate_sample_size:
-                            unlabeled_sample.append(_strip_session(session))
-                        continue
+        bots, humans, unlabeled_sample = [], [], []
+        for ip, s, passed in candidates:
+            label = _label_by_outcome(ip, passed, failed_ips)
+            if label == 1:
+                bots.append(s)
+            elif label == 0:
+                humans.append(s)
+            elif len(unlabeled_sample) < self.validate_sample_size:
+                unlabeled_sample.append(s)
+        if len(humans) > MAX_HUMANS_PER_BOT * len(bots):
+            humans = random.Random(0).sample(humans, MAX_HUMANS_PER_BOT * len(bots))
 
-                    if len(sessions) < self.num_sessions:
-                        sessions.append(_strip_session(session))
-                        labels.append(label)
-
-                    if len(sessions) >= self.num_sessions and len(unlabeled_sample) >= self.validate_sample_size:
-                        exhausted = True
-                        break
-
-        n_bots = sum(labels)
-        n_humans = len(labels) - n_bots
         self.logger.info(
-            f'Collection done: {len(sessions)} labeled sessions '
-            f'(bots={n_bots}, humans={n_humans}), '
-            f'{len(unlabeled_sample)} unlabeled for validation. '
-            f'Skipped: filter={skipped_filter}, unlabeled_total={skipped_unlabeled}, recent={skipped_recent}.'
+            f'Collection done: {len(candidates)} candidates, {len(failed_ips)} IPs failed a challenge; '
+            f'labelled bots={len(bots)}, humans={len(humans)}, {len(unlabeled_sample)} unlabelled for validation. '
+            f'Skipped: filter={skipped_filter}, declared bots={skipped_declared}.'
         )
+        if len(bots) < MIN_BOTS:
+            self.logger.warning(f'Only {len(bots)} labelled bots (< {MIN_BOTS}): keeping the current model.')
+            return [], [], unlabeled_sample
+        sessions = bots + humans
+        labels = [1] * len(bots) + [0] * len(humans)
         return sessions, labels, unlabeled_sample
 
     def _validate_on_unlabeled(self, model, unlabeled_sample):

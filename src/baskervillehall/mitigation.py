@@ -58,6 +58,15 @@ def is_passed(banjax_decision):
     return (banjax_decision or '') in PASSED_DECISIONS
 
 
+def is_failed(banjax_decision):
+    """The client failed a challenge (SHA, ALTCHA or click) and banjax blocked it. Password
+    challenges are left out: people who do not know a password are not bots."""
+    d = banjax_decision or ''
+    if 'Password' in d:
+        return False
+    return d == 'FailedChallengeBlock' or d.startswith('TooManyFailed')
+
+
 def altcha_click_event(banjax_decision):
     """'shown' for a one-click AltCha challenge page (any source: ip, session, ua, host, sitewide),
     'passed' for the request right after a solved one, else None. Banjax logs the pass only on that

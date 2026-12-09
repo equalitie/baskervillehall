@@ -83,14 +83,16 @@ class BaskervilleClassifier(object):
                 # 'static_ratio',  # Removed: penalizes API endpoints (no CSS/JS) as bots
                 'num_ciphers',
                 # 'num_languages',  # Removed: Cloudflare only logs primary language (always 1), incompatible with training data
-                'ua_score', 'hour_bucket', 'odd_hour', 'fingerprints_score',
+                # ua_score, short_ua: removed (Dec 2026), they are computed from the UA string like
+                # the old UA-based labels and let the model read the label instead of behaviour.
+                'hour_bucket', 'odd_hour', 'fingerprints_score',
                 'interval_cv', 'interval_consistency',
                 'rate_499',
                 # Binary browser-fingerprint features — numeric (0/1), NOT categorical.
                 # headless_ua, bot_ua, ai_bot_ua: excluded — they ARE the training labels
                 # (label leakage). The model learns behavioral correlates of these instead.
                 # verified_bot: excluded — always 0 in training (pre-filtered).
-                'valid_browser_ciphers', 'weak_cipher', 'short_ua',
+                'valid_browser_ciphers', 'weak_cipher',
                 # entropy is already listed above (line 80). No duplicate needed.
             ]
 

@@ -911,6 +911,7 @@ class BaskervillehallSession(object):
         t_ser = self._t()
         requests_formatted = []
         passed_challenge = False
+        failed_challenge = False
         bot_score = -1.0
         bot_score_top_factor = ''
         deflect_password = False
@@ -945,6 +946,8 @@ class BaskervillehallSession(object):
                 bot_score_top_factor = r['bot_score_top_factor']
             if r['deflect_password']:
                 deflect_password = True
+            if r.get('failed_challenge'):
+                failed_challenge = True
             if r.get('google_referer'):
                 google_referer_count += 1
             requests_formatted.append(rf)
@@ -967,6 +970,8 @@ class BaskervillehallSession(object):
             'primary_session': session.get('primary_session', False),
             'requests': requests_formatted,
             'passed_challenge': passed_challenge,
+            # banjax blocked this client for failing a challenge: the classifier's bot label
+            'failed_challenge': failed_challenge,
             'bot_score': bot_score,
             'bot_score_top_factor': bot_score_top_factor,
             'deflect_password': deflect_password,
@@ -1694,6 +1699,7 @@ class BaskervillehallSession(object):
                         self._acc('whitelist_checks', t_wl)
 
                         passed_challenge = False
+                        failed_challenge = False
                         deflect_password = False
                         bot_score = data.get('banjax_bot_score', -1.0)
                         bot_score_top_factor = data.get('banjax_bot_score_top_factor', '')
@@ -1702,6 +1708,8 @@ class BaskervillehallSession(object):
                             banjax_decision = data['banjax_decision']
                             if mitigation.is_passed(banjax_decision):
                                 passed_challenge = True
+                            elif mitigation.is_failed(banjax_decision):
+                                failed_challenge = True
                             if banjax_decision in ['PasswordChallengePassed', 'PasswordProtectedPriorityPass',
                                                    'PasswordChallengeRoamingPassed']:
                                 deflect_password = True
@@ -1735,6 +1743,7 @@ class BaskervillehallSession(object):
                             'edge': data.get('edge', ''),
                             'static': data.get('loc_in', '') == 'static_file',
                             'passed_challenge': passed_challenge,
+                            'failed_challenge': failed_challenge,
                             'bot_score': bot_score,
                             'bot_score_top_factor': bot_score_top_factor,
                             'deflect_password': deflect_password,
