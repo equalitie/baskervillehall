@@ -912,6 +912,7 @@ class BaskervillehallSession(object):
         requests_formatted = []
         passed_challenge = False
         failed_challenge = False
+        challenged_count = 0
         bot_score = -1.0
         bot_score_top_factor = ''
         deflect_password = False
@@ -948,6 +949,8 @@ class BaskervillehallSession(object):
                 deflect_password = True
             if r.get('failed_challenge'):
                 failed_challenge = True
+            if r.get('challenged'):
+                challenged_count += 1
             if r.get('google_referer'):
                 google_referer_count += 1
             requests_formatted.append(rf)
@@ -972,6 +975,7 @@ class BaskervillehallSession(object):
             'passed_challenge': passed_challenge,
             # banjax blocked this client for failing a challenge: the classifier's bot label
             'failed_challenge': failed_challenge,
+            'challenged_count': challenged_count,
             'bot_score': bot_score,
             'bot_score_top_factor': bot_score_top_factor,
             'deflect_password': deflect_password,
@@ -1744,6 +1748,10 @@ class BaskervillehallSession(object):
                             'static': data.get('loc_in', '') == 'static_file',
                             'passed_challenge': passed_challenge,
                             'failed_challenge': failed_challenge,
+                            # a challenge page instead of content (the classifier's trainer counts these per IP)
+                            'challenged': mitigation.classify(data.get('banjax_decision'),
+                                                              data.get('http_response_code'),
+                                                              data.get('loc_in')) == 'challenged',
                             'bot_score': bot_score,
                             'bot_score_top_factor': bot_score_top_factor,
                             'deflect_password': deflect_password,

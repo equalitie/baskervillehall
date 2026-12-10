@@ -78,6 +78,11 @@ MAX_SESSIONS_PER_IP = 5
 MAX_HUMANS_PER_BOT = 8
 # Fewer labelled bots than this: keep the current model.
 MIN_BOTS = 200
+# An IP that got the challenge page this many times in the window and never passed it counts as
+# failed: banjax bans mostly drop requests before nginx, so explicit failures are rare in the logs
+# (5-22 IPs per hour against ~90 in Kibana), while scripts that cannot solve the challenge just
+# keep getting the page. People pass it the first time.
+MIN_CHALLENGES_WITHOUT_PASS = 3
 
 
 def _is_declared_bot(session):
@@ -165,32 +170,43 @@ class BaskervillehallClassifierTrainer:
         """
         candidates = []          # (ip, stripped session, passed_challenge)
         failed_ips = set()
+        challenged_per_ip = Counter()
+        passed_ips = set()
         per_ip = Counter()
         time_now = int(time.time())
         skipped_filter = skipped_declared = 0
         max_candidates = self.num_sessions * 4
 
+        # Each partition is read up to the current-time boundary on its own: stopping everything at
+        # the first recent message left the other partitions unread (a 32 h topic gave ~1 h of data).
+        consumer.resume(*consumer.assignment())
         consumer.seek_to_beginning()
+        done_partitions = set()
         self.logger.info(f'Collecting up to {max_candidates} candidate sessions...')
 
         exhausted = False
+        empty_polls = 0
         while not exhausted and len(candidates) < max_candidates:
             raw_messages = consumer.poll(
                 timeout_ms=self.kafka_timeout_ms,
                 max_records=self.kafka_max_size,
             )
             if not raw_messages:
-                self.logger.info('No more messages from Kafka — topic exhausted.')
-                break
-
-            for _, messages in raw_messages.items():
-                if exhausted:
+                empty_polls += 1    # a slow fetch also returns nothing: give it a few tries
+                if empty_polls >= 10:
+                    self.logger.info('No more messages from Kafka — topic exhausted.')
                     break
+                continue
+            empty_polls = 0
+
+            for tp, messages in raw_messages.items():
+                if tp in done_partitions:
+                    continue
                 for message in messages:
                     age_minutes = (time_now - message.timestamp / 1000) / 60
                     if age_minutes < self.dataset_delay_from_now_in_minutes:
-                        self.logger.info('Reached current-time boundary, stopping collection.')
-                        exhausted = True
+                        done_partitions.add(tp)
+                        consumer.pause(tp)
                         break
                     if not message.value:
                         continue
@@ -199,6 +215,9 @@ class BaskervillehallClassifierTrainer:
                     ip = session.get('ip', '')
                     if session.get('failed_challenge'):
                         failed_ips.add(ip)
+                    challenged_per_ip[ip] += int(session.get('challenged_count', 0) or 0)
+                    if session.get('passed_challenge'):
+                        passed_ips.add(ip)
 
                     if (session.get('asset_only', False) or session.get('primary_session', False)
                             or session.get('verified_bot', False) or len(session.get('requests', [])) < 8):
@@ -211,6 +230,16 @@ class BaskervillehallClassifierTrainer:
                         continue
                     per_ip[ip] += 1
                     candidates.append((ip, _strip_session(session), bool(session.get('passed_challenge'))))
+
+            if done_partitions >= consumer.assignment():
+                self.logger.info('All partitions reached the current-time boundary.')
+                exhausted = True
+
+        never_passed = {ip for ip, n in challenged_per_ip.items()
+                        if n >= MIN_CHALLENGES_WITHOUT_PASS and ip not in passed_ips}
+        self.logger.info(f'Bot IPs: {len(failed_ips)} with a failed challenge, '
+                         f'{len(never_passed - failed_ips)} more challenged {MIN_CHALLENGES_WITHOUT_PASS}+ times without passing.')
+        failed_ips |= never_passed
 
         bots, humans, unlabeled_sample = [], [], []
         for ip, s, passed in candidates:
